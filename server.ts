@@ -29,6 +29,8 @@ async function processAudio(url: string, outputPath: string): Promise<void> {
       "-x", // חילוץ אודיו בלבד
       "--audio-format", "mp3", // המרה ל-mp3
       "--audio-quality", "0", // האיכות הטובה ביותר
+      "-4", // כפיית שימוש ב-IPv4 (עוזר לעקוף חסימות שרתים של יוטיוב ב-Render)
+      "--extractor-args", "youtube:player_client=android", // התחזות למכשיר אנדרואיד למניעת זיהוי כבוט
       "-o", outputPath, // נתיב פלט ספציפי
       url,
     ],
