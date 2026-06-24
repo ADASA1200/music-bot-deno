@@ -1,148 +1,392 @@
 // server.ts
 import { serve } from "https://deno.land/std@0.190.0/http/server.ts";
-import { google } from "npm:googleapis";
-import * as fs from "node:fs";
-import * as path from "node:path";
-import { randomUUID } from "node:crypto";
+import { v4 } from "https://deno.land/std@0.208.0/uuid/mod.ts";
 
-// אתחול לקוח Google Drive עם פרטי חשבון שירות
-function getDriveClient() {
-  const credentialsEnv = Deno.env.get("GOOGLE_SERVICE_ACCOUNT_JSON");
-  if (!credentialsEnv) {
-    throw new Error("משתנה סביבה GOOGLE_SERVICE_ACCOUNT_JSON חסר");
-  }
-
-  const credentials = JSON.parse(credentialsEnv);
-  const auth = new google.auth.GoogleAuth({
-    credentials,
-    scopes: ["https://www.googleapis.com/auth/drive.file"],
-  });
-
-  return google.drive({ version: "v3", auth });
+// Types
+interface GoogleAuthResponse {
+  access_token: string;
+  expires_in: number;
 }
 
-// פונקציה להורדת השיר והמרתו ל-MP3
-async function processAudio(url: string, outputPath: string): Promise<void> {
-  // הרצת yt-dlp כמעטפת תהליך נפרד לכתיבה ישירה לדיסק
-  const command = new Deno.Command("yt-dlp", {
-    args: [
-      "-x", // חילוץ אודיו בלבד
-      "--audio-format", "mp3", // המרה ל-mp3
-      "--audio-quality", "0", // האיכות הטובה ביותר
-      "-4", // כפיית שימוש ב-IPv4 (עוזר לעקוף חסימות שרתים של יוטיוב ב-Render)
-      "--extractor-args", "youtube:player_client=android", // התחזות למכשיר אנדרואיד למניעת זיהוי כבוט
-      "-o", outputPath, // נתיב פלט ספציפי
-      url,
-    ],
-    stdout: "piped",
-    stderr: "piped",
-  });
-
-  const { code, stderr } = await command.output();
-  
-  if (code !== 0) {
-    const errorString = new TextDecoder().decode(stderr);
-    throw new Error(`שגיאת שורת פקודה ב-yt-dlp: ${errorString}`);
-  }
+interface DriveFileResponse {
+  id: string;
+  webViewLink: string;
+  webContentLink: string;
 }
 
-// פונקציה להעלאה לדרייב, הגדרת הרשאות והחזרת קישור
-async function uploadToDriveAndShare(filePath: string, fileName: string) {
-  const drive = getDriveClient();
+interface ProcessingState {
+  isProcessing: boolean;
+  lastCheck: number;
+}
 
-  // יצירת Metadata של הקובץ
-  const fileMetadata = {
+// Global state: ensure only ONE audio processing at a time (512MB RAM limit)
+let processingState: ProcessingState = {
+  isProcessing: false,
+  lastCheck: Date.now(),
+};
+
+// ============= HELPER: Google Service Account Auth =============
+async function getGoogleAccessToken(): Promise<string> {
+  const credentialsJson = Deno.env.get("GOOGLE_SERVICE_ACCOUNT_JSON");
+  if (!credentialsJson) {
+    throw new Error("Missing env: GOOGLE_SERVICE_ACCOUNT_JSON");
+  }
+
+  const credentials = JSON.parse(credentialsJson);
+  const now = Math.floor(Date.now() / 1000);
+  const exp = now + 3600;
+
+  // Construct JWT header and payload
+  const header = {
+    alg: "RS256",
+    typ: "JWT",
+  };
+  const payload = {
+    iss: credentials.client_email,
+    scope: "https://www.googleapis.com/auth/drive.file",
+    aud: "https://oauth2.googleapis.com/token",
+    exp: exp,
+    iat: now,
+  };
+
+  // Encode and sign (using Web Crypto API built into Deno)
+  const headerEncoded = btoa(JSON.stringify(header))
+    .replace(/=/g, "")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_");
+  const payloadEncoded = btoa(JSON.stringify(payload))
+    .replace(/=/g, "")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_");
+  const signedMessage = `${headerEncoded}.${payloadEncoded}`;
+
+  const privateKey = await crypto.subtle.importKey(
+    "pkcs8",
+    new TextEncoder().encode(credentials.private_key),
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+
+  const signature = await crypto.subtle.sign(
+    "RSASSA-PKCS1-v1_5",
+    privateKey,
+    new TextEncoder().encode(signedMessage)
+  );
+  const signatureEncoded = btoa(
+    String.fromCharCode(...new Uint8Array(signature))
+  )
+    .replace(/=/g, "")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_");
+
+  const jwt = `${signedMessage}.${signatureEncoded}`;
+
+  // Exchange JWT for access token
+  const tokenResponse = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+      assertion: jwt,
+    }),
+  });
+
+  if (!tokenResponse.ok) {
+    throw new Error(
+      `Google auth failed: ${await tokenResponse.text()}`
+    );
+  }
+
+  const tokenData = (await tokenResponse.json()) as GoogleAuthResponse;
+  return tokenData.access_token;
+}
+
+// ============= HELPER: YouTube Bypass with yt-dlp =============
+async function downloadAndConvertAudio(
+  url: string,
+  outputPath: string,
+  retries: number = 2
+): Promise<void> {
+  let lastError: Error | null = null;
+
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const args = [
+        "-x", // Extract audio only
+        "--audio-format", "mp3",
+        "--audio-quality", "0",
+        "-4", // Force IPv4 (critical for Render)
+        "--no-warnings",
+        "--quiet",
+      ];
+
+      // Add YouTube-specific bypass arguments based on attempt
+      if (attempt === 0) {
+        args.push(
+          "--extractor-args",
+          "youtube:player_client=android" // Try Android client first
+        );
+      } else if (attempt === 1) {
+        args.push(
+          "--extractor-args",
+          "youtube:player_client=web" // Fallback to web client
+        );
+      }
+
+      args.push(
+        "-o",
+        outputPath,
+        url
+      );
+
+      console.log(`[🎬] Download attempt ${attempt + 1}/${retries + 1}: ${url}`);
+
+      const command = new Deno.Command("yt-dlp", {
+        args: args,
+        stdout: "piped",
+        stderr: "piped",
+      });
+
+      const { code, stderr } = await command.output();
+
+      if (code === 0) {
+        console.log(`[✅] Download succeeded on attempt ${attempt + 1}`);
+        return;
+      }
+
+      lastError = new Error(new TextDecoder().decode(stderr));
+      const errorMsg = lastError.message.substring(0, 150);
+      console.warn(`[⚠️] Attempt ${attempt + 1} failed: ${errorMsg}`);
+
+      // Wait before retry with exponential backoff
+      if (attempt < retries) {
+        const delayMs = 2000 * (attempt + 1);
+        console.log(`[⏳] Waiting ${delayMs}ms before retry...`);
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+    } catch (e) {
+      lastError = e as Error;
+      console.error(`[❌] Attempt ${attempt + 1} exception: ${lastError.message}`);
+    }
+  }
+
+  throw new Error(
+    `yt-dlp failed after ${retries + 1} attempts. Last error: ${lastError?.message || "Unknown error"}`
+  );
+}
+
+// ============= HELPER: Upload to Google Drive =============
+async function uploadToDriveAndShare(
+  filePath: string,
+  fileName: string,
+  accessToken: string
+): Promise<{ url: string; downloadUrl: string }> {
+  console.log(`[📁] Starting Drive upload for: ${fileName}`);
+
+  // Step 1: Create file metadata
+  const createMetadata = {
     name: fileName,
     mimeType: "audio/mpeg",
   };
 
-  // הזרמת הקובץ ישירות מהדיסק (חיסכון בזיכרון RAM)
-  const media = {
-    mimeType: "audio/mpeg",
-    body: fs.createReadStream(filePath),
-  };
+  // Step 2: Initiate resumable upload session
+  console.log(`[🔐] Initiating resumable upload session...`);
+  const sessionResponse = await fetch(
+    "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable",
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(createMetadata),
+    }
+  );
 
-  // העלאת הקובץ
-  const uploadResponse = await drive.files.create({
-    requestBody: fileMetadata,
-    media: media,
-    fields: "id, webViewLink, webContentLink",
-  });
+  if (!sessionResponse.ok) {
+    throw new Error(
+      `Failed to initiate Drive upload: ${sessionResponse.status} ${await sessionResponse.text()}`
+    );
+  }
 
-  const fileId = uploadResponse.data.id;
+  const sessionUri = sessionResponse.headers.get("location");
+  if (!sessionUri) throw new Error("No upload session URI returned");
 
-  if (!fileId) throw new Error("שגיאה בקבלת מזהה קובץ מהדרייב.");
+  console.log(`[📤] Session URI obtained, streaming file...`);
 
-  // הגדרת הרשאות ציבוריות לקריאה בלבד (כדי שהמשתמש יוכל להוריד/לצפות)
-  await drive.permissions.create({
-    fileId: fileId,
-    requestBody: {
-      role: "reader",
-      type: "anyone",
+  // Step 3: Stream file to Drive
+  const fileContent = await Deno.readFile(filePath);
+  console.log(`[📊] File size: ${(fileContent.length / 1024 / 1024).toFixed(2)} MB`);
+
+  const uploadRes = await fetch(sessionUri, {
+    method: "PUT",
+    headers: {
+      "Content-Type": "audio/mpeg",
     },
+    body: fileContent,
   });
+
+  if (!uploadRes.ok) {
+    throw new Error(
+      `Failed to upload file: ${uploadRes.status} ${await uploadRes.text()}`
+    );
+  }
+
+  const fileData = (await uploadRes.json()) as DriveFileResponse;
+  console.log(`[✅] File uploaded, ID: ${fileData.id}`);
+
+  // Step 4: Make file publicly readable
+  console.log(`[🔓] Setting public permissions...`);
+  const permissionRes = await fetch(
+    `https://www.googleapis.com/drive/v3/files/${fileData.id}/permissions`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ role: "reader", type: "anyone" }),
+    }
+  );
+
+  if (!permissionRes.ok) {
+    console.warn(
+      `[⚠️] Warning: Could not set public permission: ${permissionRes.status}`
+    );
+  }
+
+  console.log(`[🎉] Drive upload complete!`);
 
   return {
-    url: uploadResponse.data.webViewLink,
-    downloadUrl: uploadResponse.data.webContentLink,
+    url: fileData.webViewLink,
+    downloadUrl: fileData.webContentLink,
   };
 }
 
-// פונקציית הניתוב הראשית (HTTP Handler)
+// ============= MAIN HANDLER =============
 async function handler(req: Request): Promise<Response> {
+  // Health check endpoint
+  if (req.url.endsWith("/health") && req.method === "GET") {
+    return new Response(
+      JSON.stringify({
+        status: "ok",
+        processing: processingState.isProcessing,
+        timestamp: new Date().toISOString(),
+      }),
+      {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }
+    );
+  }
+
   if (req.method !== "POST") {
-    return new Response("Method Not Allowed", { status: 405 });
+    return new Response(JSON.stringify({ error: "Only POST allowed" }), {
+      status: 405,
+    });
+  }
+
+  // Prevent concurrent processing
+  if (processingState.isProcessing) {
+    console.warn(`[⚠️] Server busy, rejecting request`);
+    return new Response(
+      JSON.stringify({
+        error: "Server is busy processing another request. Please try again in 30 seconds.",
+      }),
+      { status: 503 }
+    );
   }
 
   let tmpFilePath = "";
 
   try {
+    processingState.isProcessing = true;
+    const startTime = Date.now();
+
     const body = await req.json();
     const { url } = body;
 
-    if (!url) {
-      return new Response(JSON.stringify({ error: "נא לספק URL תקין" }), { status: 400 });
+    if (!url || typeof url !== "string") {
+      return new Response(JSON.stringify({ error: "Valid 'url' field required" }), {
+        status: 400,
+      });
     }
 
-    // הגדרת נתיב זמני ייחודי בזיכרון הדיסק
-    const filename = `music_${randomUUID()}.mp3`;
-    tmpFilePath = path.join("/tmp", filename);
+    const filename = `song_${v4()}.mp3`;
+    tmpFilePath = `/tmp/${filename}`;
 
-    console.log(`[+] מתחיל תהליך עבור URL: ${url}`);
-    
-    // 1. הורדה והמרה ישירה ל- /tmp
-    await processAudio(url, tmpFilePath);
-    console.log(`[+] הורדה הושלמה, מעלה לדרייב: ${tmpFilePath}`);
+    console.log(`\n${"=".repeat(60)}`);
+    console.log(`[🚀] Processing request: ${url}`);
+    console.log(`${"=".repeat(60)}\n`);
 
-    // 2. העלאה ל-Google Drive בזרם נתונים ויצירת קישור
-    const driveLinks = await uploadToDriveAndShare(tmpFilePath, filename);
-    console.log(`[+] העלאה הושלמה. קישור: ${driveLinks.url}`);
+    // Step 1: Download and convert
+    await downloadAndConvertAudio(url, tmpFilePath, 2);
 
-    // 3. החזרת המידע לסקרפט ב-GAS
-    return new Response(JSON.stringify({
-      success: true,
-      filename: filename,
-      url: driveLinks.url,
-      downloadUrl: driveLinks.downloadUrl
-    }), {
-      headers: { "Content-Type": "application/json" }
-    });
+    // Verify file exists
+    const stat = await Deno.stat(tmpFilePath);
+    if (stat.size === 0) {
+      throw new Error("Downloaded file is empty (0 bytes)");
+    }
+    console.log(`[✅] Audio file ready: ${(stat.size / 1024 / 1024).toFixed(2)} MB\n`);
 
+    // Step 2: Get Drive auth
+    console.log(`[🔑] Authenticating with Google...`);
+    const accessToken = await getGoogleAccessToken();
+    console.log(`[✅] Authentication successful\n`);
+
+    // Step 3: Upload to Drive
+    const links = await uploadToDriveAndShare(tmpFilePath, filename, accessToken);
+    console.log(`\n[✅] Drive links ready`);
+
+    const elapsedTime = Math.round((Date.now() - startTime) / 1000);
+    console.log(`[⏱️] Total time: ${elapsedTime}s\n`);
+
+    // Return success
+    return new Response(
+      JSON.stringify({
+        success: true,
+        filename: filename,
+        url: links.url,
+        downloadUrl: links.downloadUrl,
+      }),
+      {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }
+    );
   } catch (error) {
-    console.error("[-] שגיאה בתהליך:", error);
-    return new Response(JSON.stringify({ success: false, error: error.message }), { status: 500 });
+    const errorMsg = error instanceof Error ? error.message : String(error);
+    console.error(`\n[❌] Error: ${errorMsg}\n`);
+
+    return new Response(
+      JSON.stringify({
+        success: false,
+        error: errorMsg,
+      }),
+      {
+        status: 500,
+        headers: { "Content-Type": "application/json" },
+      }
+    );
   } finally {
-    // 4. ניקוי אגרסיבי: הסרת הקובץ מהדיסק הזמני כדי למנוע קריסת שרת בגלל חוסר מקום
-    if (tmpFilePath && fs.existsSync(tmpFilePath)) {
+    // Cleanup
+    processingState.isProcessing = false;
+    if (tmpFilePath) {
       try {
         await Deno.remove(tmpFilePath);
-        console.log(`[+] קובץ זמני נוקה: ${tmpFilePath}`);
+        console.log(`[🗑️] Cleaned temporary file\n`);
       } catch (cleanupError) {
-        console.error(`[-] שגיאה בניקוי הקובץ הזמני: ${cleanupError.message}`);
+        console.error(`[⚠️] Cleanup error (non-critical): ${cleanupError}`);
       }
     }
   }
 }
 
-// הפעלת השרת
+// Start server
+console.log(`\n${"=".repeat(60)}`);
+console.log(`🎵 Music Bot Server v1.0`);
+console.log(`Starting on port 8000...`);
+console.log(`${"=".repeat(60)}\n`);
+
 serve(handler, { port: 8000 });
