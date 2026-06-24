@@ -1,88 +1,93 @@
-// server.ts
-import { serve } from "https://deno.land/std@0.190.0/http/server.ts";
-const filename = song_${crypto.randomUUID()}.mp3;
-// Types
-interface GoogleAuthResponse {
-  access_token: string;
-  expires_in: number;
-}
+// server.ts — Music Bot API (hardened, June 2026)
+// Deno.serve (built-in) + yt-dlp with anti-block layers.
 
-interface DriveFileResponse {
-  id: string;
-  webViewLink: string;
-  webContentLink: string;
-}
+const PORT = Number(Deno.env.get("PORT") ?? "8000");
+const COOKIES_PATH = "/tmp/cookies.txt";
+const BGUTIL_HOME = "/opt/bgutil/server";
 
-interface ProcessingState {
-  isProcessing: boolean;
-  lastCheck: number;
-}
-
-// Global state: ensure only ONE audio processing at a time (512MB RAM limit)
-let processingState: ProcessingState = {
-  isProcessing: false,
-  lastCheck: Date.now(),
-};
-
-// ============= HELPER: Google Service Account Auth =============
-async function getGoogleAccessToken(): Promise<string> {
-  const credentialsJson = Deno.env.get("GOOGLE_SERVICE_ACCOUNT_JSON");
-  if (!credentialsJson) {
-    throw new Error("Missing env: GOOGLE_SERVICE_ACCOUNT_JSON");
+// ---- One-time startup: materialise cookies from env, if provided ----
+// Set YOUTUBE_COOKIES_B64 in Render = base64 of a Netscape cookies.txt
+// exported from a logged-in (preferably THROWAWAY) Google account.
+let HAS_COOKIES = false;
+try {
+  const b64 = Deno.env.get("YOUTUBE_COOKIES_B64");
+  if (b64) {
+    const bin = atob(b64.trim());
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    await Deno.writeFile(COOKIES_PATH, bytes);
+    HAS_COOKIES = true;
+    console.log("[init] cookies.txt written from env");
+  } else {
+    console.log("[init] no YOUTUBE_COOKIES_B64 set (running without cookies)");
   }
+} catch (e) {
+  console.warn("[init] failed to write cookies:", e);
+}
 
-  const credentials = JSON.parse(credentialsJson);
+// Optional residential/ISP proxy — the single most effective fix for
+// datacenter-IP blocks. e.g. http://user:pass@host:port
+const YT_PROXY = Deno.env.get("YT_PROXY") ?? "";
+
+interface ProcessingState { isProcessing: boolean; }
+const state: ProcessingState = { isProcessing: false };
+
+// ===================== Google Service-Account auth =====================
+interface GoogleAuthResponse { access_token: string; expires_in: number; }
+interface DriveFileResponse { id: string; webViewLink: string; webContentLink: string; }
+
+function b64url(bytes: Uint8Array): string {
+  let s = "";
+  for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
+}
+function b64urlStr(str: string): string {
+  return b64url(new TextEncoder().encode(str));
+}
+// Proper PEM -> DER (the old version fed the PEM text straight into importKey,
+// which fails). This strips the armor and base64-decodes to raw DER bytes.
+function pemToDer(pem: string): Uint8Array {
+  const body = pem
+    .replace(/-----BEGIN [^-]+-----/g, "")
+    .replace(/-----END [^-]+-----/g, "")
+    .replace(/\s+/g, "");
+  const bin = atob(body);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function getGoogleAccessToken(): Promise<string> {
+  const raw = Deno.env.get("GOOGLE_SERVICE_ACCOUNT_JSON");
+  if (!raw) throw new Error("Missing env: GOOGLE_SERVICE_ACCOUNT_JSON");
+  const creds = JSON.parse(raw);
+
   const now = Math.floor(Date.now() / 1000);
-  const exp = now + 3600;
-
-  // Construct JWT header and payload
-  const header = {
-    alg: "RS256",
-    typ: "JWT",
-  };
+  const header = { alg: "RS256", typ: "JWT" };
   const payload = {
-    iss: credentials.client_email,
+    iss: creds.client_email,
     scope: "https://www.googleapis.com/auth/drive.file",
     aud: "https://oauth2.googleapis.com/token",
-    exp: exp,
+    exp: now + 3600,
     iat: now,
   };
+  const signingInput = `${b64urlStr(JSON.stringify(header))}.${b64urlStr(JSON.stringify(payload))}`;
 
-  // Encode and sign (using Web Crypto API built into Deno)
-  const headerEncoded = btoa(JSON.stringify(header))
-    .replace(/=/g, "")
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_");
-  const payloadEncoded = btoa(JSON.stringify(payload))
-    .replace(/=/g, "")
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_");
-  const signedMessage = `${headerEncoded}.${payloadEncoded}`;
-
-  const privateKey = await crypto.subtle.importKey(
+  const key = await crypto.subtle.importKey(
     "pkcs8",
-    new TextEncoder().encode(credentials.private_key),
+    pemToDer(creds.private_key),
     { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
     false,
-    ["sign"]
+    ["sign"],
   );
-
-  const signature = await crypto.subtle.sign(
+  const sig = await crypto.subtle.sign(
     "RSASSA-PKCS1-v1_5",
-    privateKey,
-    new TextEncoder().encode(signedMessage)
+    key,
+    new TextEncoder().encode(signingInput),
   );
-  const signatureEncoded = btoa(
-    String.fromCharCode(...new Uint8Array(signature))
-  )
-    .replace(/=/g, "")
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_");
+  const jwt = `${signingInput}.${b64url(new Uint8Array(sig))}`;
 
-  const jwt = `${signedMessage}.${signatureEncoded}`;
-
-  // Exchange JWT for access token
-  const tokenResponse = await fetch("https://oauth2.googleapis.com/token", {
+  const res = await fetch("https://oauth2.googleapis.com/token", {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({
@@ -90,302 +95,156 @@ async function getGoogleAccessToken(): Promise<string> {
       assertion: jwt,
     }),
   });
-
-  if (!tokenResponse.ok) {
-    throw new Error(
-      `Google auth failed: ${await tokenResponse.text()}`
-    );
-  }
-
-  const tokenData = (await tokenResponse.json()) as GoogleAuthResponse;
-  return tokenData.access_token;
+  if (!res.ok) throw new Error(`Google auth failed: ${await res.text()}`);
+  return ((await res.json()) as GoogleAuthResponse).access_token;
 }
 
-// ============= HELPER: YouTube Bypass with yt-dlp =============
-async function downloadAndConvertAudio(
-  url: string,
-  outputPath: string,
-  retries: number = 2
-): Promise<void> {
-  let lastError: Error | null = null;
+// ===================== yt-dlp with anti-block layers =====================
+// Each attempt changes the YouTube "player client" + impersonation profile.
+// The PO-token plugin + cookies + proxy ride along on every attempt.
+interface Attempt { clientArgs: string[]; impersonate: string | null; useCookies: boolean; }
 
-  for (let attempt = 0; attempt <= retries; attempt++) {
+const ATTEMPTS: Attempt[] = [
+  // 0: let yt-dlp pick its smart default client set, pretend to be Chrome
+  { clientArgs: [], impersonate: "chrome", useCookies: true },
+  // 1: TV client — usually clean for audio, tolerant on flagged IPs
+  { clientArgs: ["--extractor-args", "youtube:player_client=tv"], impersonate: "chrome", useCookies: true },
+  // 2: iOS client
+  { clientArgs: ["--extractor-args", "youtube:player_client=ios"], impersonate: null, useCookies: true },
+  // 3: Safari web client + Safari TLS fingerprint
+  { clientArgs: ["--extractor-args", "youtube:player_client=web_safari"], impersonate: "safari", useCookies: true },
+  // 4: Android, no cookies (web cookies don't belong on the android client)
+  { clientArgs: ["--extractor-args", "youtube:player_client=android"], impersonate: null, useCookies: false },
+];
+
+function buildArgs(url: string, out: string, a: Attempt): string[] {
+  const args = [
+    "-x", "--audio-format", "mp3", "--audio-quality", "0",
+    "-4",
+    "--no-warnings", "--no-progress", "--no-playlist",
+    // yt-dlp needs a JS runtime for nsig/n-challenge solving; deno is in PATH:
+    "--extractor-args", `youtubepot-bgutilscript:server_home=${BGUTIL_HOME}`,
+    // be a polite client — random small delays look less bot-like:
+    "--sleep-requests", "1", "--sleep-interval", "2", "--max-sleep-interval", "5",
+    "--retries", "3", "--fragment-retries", "5",
+    "-o", out,
+  ];
+  if (a.impersonate) args.push("--impersonate", a.impersonate);
+  if (a.useCookies && HAS_COOKIES) args.push("--cookies", COOKIES_PATH);
+  if (YT_PROXY) args.push("--proxy", YT_PROXY);
+  args.push(...a.clientArgs);
+  args.push(url);
+  return args;
+}
+
+async function downloadAndConvertAudio(url: string, out: string): Promise<void> {
+  let lastErr = "";
+  for (let i = 0; i < ATTEMPTS.length; i++) {
+    const args = buildArgs(url, out, ATTEMPTS[i]);
     try {
-      const args = [
-        "-x", // Extract audio only
-        "--audio-format", "mp3",
-        "--audio-quality", "0",
-        "-4", // Force IPv4 (critical for Render)
-        "--no-warnings",
-        "--quiet",
-      ];
-
-      // Add YouTube-specific bypass arguments based on attempt
-      if (attempt === 0) {
-        args.push(
-          "--extractor-args",
-          "youtube:player_client=android" // Try Android client first
-        );
-      } else if (attempt === 1) {
-        args.push(
-          "--extractor-args",
-          "youtube:player_client=web" // Fallback to web client
-        );
-      }
-
-      args.push(
-        "-o",
-        outputPath,
-        url
-      );
-
-      console.log(`[🎬] Download attempt ${attempt + 1}/${retries + 1}: ${url}`);
-
-      const command = new Deno.Command("yt-dlp", {
-        args: args,
-        stdout: "piped",
-        stderr: "piped",
-      });
-
-      const { code, stderr } = await command.output();
-
+      const cmd = new Deno.Command("yt-dlp", { args, stdout: "piped", stderr: "piped" });
+      const { code, stderr } = await cmd.output();
       if (code === 0) {
-        console.log(`[✅] Download succeeded on attempt ${attempt + 1}`);
+        console.log(`[✓] download ok on attempt ${i + 1}`);
         return;
       }
-
-      lastError = new Error(new TextDecoder().decode(stderr));
-      const errorMsg = lastError.message.substring(0, 150);
-      console.warn(`[⚠️] Attempt ${attempt + 1} failed: ${errorMsg}`);
-
-      // Wait before retry with exponential backoff
-      if (attempt < retries) {
-        const delayMs = 2000 * (attempt + 1);
-        console.log(`[⏳] Waiting ${delayMs}ms before retry...`);
-        await new Promise((r) => setTimeout(r, delayMs));
-      }
+      lastErr = new TextDecoder().decode(stderr);
+      console.warn(`[⚠] attempt ${i + 1} failed: ${lastErr.slice(0, 160)}`);
     } catch (e) {
-      lastError = e as Error;
-      console.error(`[❌] Attempt ${attempt + 1} exception: ${lastError.message}`);
+      lastErr = e instanceof Error ? e.message : String(e);
+      console.error(`[✗] attempt ${i + 1} error: ${lastErr}`);
     }
+    // small backoff before next client
+    await new Promise((r) => setTimeout(r, 1500 * (i + 1)));
   }
-
-  throw new Error(
-    `yt-dlp failed after ${retries + 1} attempts. Last error: ${lastError?.message || "Unknown error"}`
-  );
+  throw new Error(`yt-dlp failed on all ${ATTEMPTS.length} clients. Last: ${lastErr.slice(0, 300)}`);
 }
 
-// ============= HELPER: Upload to Google Drive =============
+// ===================== Upload to Google Drive =====================
 async function uploadToDriveAndShare(
-  filePath: string,
-  fileName: string,
-  accessToken: string
+  filePath: string, fileName: string, token: string,
 ): Promise<{ url: string; downloadUrl: string }> {
-  console.log(`[📁] Starting Drive upload for: ${fileName}`);
-
-  // Step 1: Create file metadata
-  const createMetadata = {
-    name: fileName,
-    mimeType: "audio/mpeg",
-  };
-
-  // Step 2: Initiate resumable upload session
-  console.log(`[🔐] Initiating resumable upload session...`);
-  const sessionResponse = await fetch(
-    "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable",
+  const session = await fetch(
+    "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,webViewLink,webContentLink",
     {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(createMetadata),
-    }
-  );
-
-  if (!sessionResponse.ok) {
-    throw new Error(
-      `Failed to initiate Drive upload: ${sessionResponse.status} ${await sessionResponse.text()}`
-    );
-  }
-
-  const sessionUri = sessionResponse.headers.get("location");
-  if (!sessionUri) throw new Error("No upload session URI returned");
-
-  console.log(`[📤] Session URI obtained, streaming file...`);
-
-  // Step 3: Stream file to Drive
-  const fileContent = await Deno.readFile(filePath);
-  console.log(`[📊] File size: ${(fileContent.length / 1024 / 1024).toFixed(2)} MB`);
-
-  const uploadRes = await fetch(sessionUri, {
-    method: "PUT",
-    headers: {
-      "Content-Type": "audio/mpeg",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ name: fileName, mimeType: "audio/mpeg" }),
     },
-    body: fileContent,
-  });
+  );
+  if (!session.ok) throw new Error(`Drive session failed: ${session.status} ${await session.text()}`);
+  const uri = session.headers.get("location");
+  if (!uri) throw new Error("No resumable upload URI");
 
-  if (!uploadRes.ok) {
-    throw new Error(
-      `Failed to upload file: ${uploadRes.status} ${await uploadRes.text()}`
-    );
-  }
+  const content = await Deno.readFile(filePath);
+  const up = await fetch(uri, { method: "PUT", headers: { "Content-Type": "audio/mpeg" }, body: content });
+  if (!up.ok) throw new Error(`Drive upload failed: ${up.status} ${await up.text()}`);
+  const file = (await up.json()) as DriveFileResponse;
 
-  const fileData = (await uploadRes.json()) as DriveFileResponse;
-  console.log(`[✅] File uploaded, ID: ${fileData.id}`);
-
-  // Step 4: Make file publicly readable
-  console.log(`[🔓] Setting public permissions...`);
-  const permissionRes = await fetch(
-    `https://www.googleapis.com/drive/v3/files/${fileData.id}/permissions`,
+  const perm = await fetch(
+    `https://www.googleapis.com/drive/v3/files/${file.id}/permissions`,
     {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        "Content-Type": "application/json",
-      },
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
       body: JSON.stringify({ role: "reader", type: "anyone" }),
-    }
+    },
   );
+  if (!perm.ok) console.warn(`[warn] could not set public permission: ${perm.status}`);
 
-  if (!permissionRes.ok) {
-    console.warn(
-      `[⚠️] Warning: Could not set public permission: ${permissionRes.status}`
-    );
-  }
-
-  console.log(`[🎉] Drive upload complete!`);
-
-  return {
-    url: fileData.webViewLink,
-    downloadUrl: fileData.webContentLink,
-  };
+  return { url: file.webViewLink, downloadUrl: file.webContentLink };
 }
 
-// ============= MAIN HANDLER =============
+// ===================== HTTP handler =====================
 async function handler(req: Request): Promise<Response> {
-  // Health check endpoint
-  if (req.url.endsWith("/health") && req.method === "GET") {
-    return new Response(
-      JSON.stringify({
-        status: "ok",
-        processing: processingState.isProcessing,
-        timestamp: new Date().toISOString(),
-      }),
-      {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      }
-    );
-  }
+  const url = new URL(req.url);
 
-  if (req.method !== "POST") {
-    return new Response(JSON.stringify({ error: "Only POST allowed" }), {
-      status: 405,
+  if (url.pathname === "/health" && req.method === "GET") {
+    return Response.json({
+      status: "ok",
+      processing: state.isProcessing,
+      cookies: HAS_COOKIES,
+      proxy: Boolean(YT_PROXY),
     });
   }
-
-  // Prevent concurrent processing
-  if (processingState.isProcessing) {
-    console.warn(`[⚠️] Server busy, rejecting request`);
-    return new Response(
-      JSON.stringify({
-        error: "Server is busy processing another request. Please try again in 30 seconds.",
-      }),
-      { status: 503 }
+  if (req.method !== "POST") return Response.json({ error: "Only POST allowed" }, { status: 405 });
+  if (state.isProcessing) {
+    return Response.json(
+      { error: "Server busy, processing another request. Retry in ~30s." },
+      { status: 503 },
     );
   }
 
-  let tmpFilePath = "";
-
+  let tmp = "";
   try {
-    processingState.isProcessing = true;
-    const startTime = Date.now();
-
-    const body = await req.json();
-    const { url } = body;
-
-    if (!url || typeof url !== "string") {
-      return new Response(JSON.stringify({ error: "Valid 'url' field required" }), {
-        status: 400,
-      });
+    state.isProcessing = true;
+    const { url: target } = await req.json();
+    if (!target || typeof target !== "string") {
+      return Response.json({ error: "Valid 'url' field required" }, { status: 400 });
     }
 
-    const filename = `song_${v4()}.mp3`;
-    tmpFilePath = `/tmp/${filename}`;
+    const filename = `song_${crypto.randomUUID()}.mp3`;
+    tmp = `/tmp/${filename}`;
+    console.log(`[→] ${target}`);
 
-    console.log(`\n${"=".repeat(60)}`);
-    console.log(`[🚀] Processing request: ${url}`);
-    console.log(`${"=".repeat(60)}\n`);
+    await downloadAndConvertAudio(target, tmp);
+    const st = await Deno.stat(tmp);
+    if (st.size === 0) throw new Error("Downloaded file is empty");
+    console.log(`[✓] audio ready: ${st.size} bytes`);
 
-    // Step 1: Download and convert
-    await downloadAndConvertAudio(url, tmpFilePath, 2);
+    const token = await getGoogleAccessToken();
+    const links = await uploadToDriveAndShare(tmp, filename, token);
+    console.log(`[✓] uploaded to Drive`);
 
-    // Verify file exists
-    const stat = await Deno.stat(tmpFilePath);
-    if (stat.size === 0) {
-      throw new Error("Downloaded file is empty (0 bytes)");
-    }
-    console.log(`[✅] Audio file ready: ${(stat.size / 1024 / 1024).toFixed(2)} MB\n`);
-
-    // Step 2: Get Drive auth
-    console.log(`[🔑] Authenticating with Google...`);
-    const accessToken = await getGoogleAccessToken();
-    console.log(`[✅] Authentication successful\n`);
-
-    // Step 3: Upload to Drive
-    const links = await uploadToDriveAndShare(tmpFilePath, filename, accessToken);
-    console.log(`\n[✅] Drive links ready`);
-
-    const elapsedTime = Math.round((Date.now() - startTime) / 1000);
-    console.log(`[⏱️] Total time: ${elapsedTime}s\n`);
-
-    // Return success
-    return new Response(
-      JSON.stringify({
-        success: true,
-        filename: filename,
-        url: links.url,
-        downloadUrl: links.downloadUrl,
-      }),
-      {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      }
-    );
-  } catch (error) {
-    const errorMsg = error instanceof Error ? error.message : String(error);
-    console.error(`\n[❌] Error: ${errorMsg}\n`);
-
-    return new Response(
-      JSON.stringify({
-        success: false,
-        error: errorMsg,
-      }),
-      {
-        status: 500,
-        headers: { "Content-Type": "application/json" },
-      }
-    );
+    return Response.json({ success: true, filename, url: links.url, downloadUrl: links.downloadUrl });
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    console.error(`[✗] ${msg}`);
+    return Response.json({ success: false, error: msg }, { status: 500 });
   } finally {
-    // Cleanup
-    processingState.isProcessing = false;
-    if (tmpFilePath) {
-      try {
-        await Deno.remove(tmpFilePath);
-        console.log(`[🗑️] Cleaned temporary file\n`);
-      } catch (cleanupError) {
-        console.error(`[⚠️] Cleanup error (non-critical): ${cleanupError}`);
-      }
-    }
+    state.isProcessing = false;
+    if (tmp) { try { await Deno.remove(tmp); } catch { /* ignore */ } }
   }
 }
 
-// Start server
-console.log(`\n${"=".repeat(60)}`);
-console.log(`🎵 Music Bot Server v1.0`);
-console.log(`Starting on port 8000...`);
-console.log(`${"=".repeat(60)}\n`);
-
-serve(handler, { port: 8000 });
+console.log(`[🚀] Music Bot API on :${PORT}  (cookies=${HAS_COOKIES}, proxy=${Boolean(YT_PROXY)})`);
+Deno.serve({ port: PORT }, handler);
