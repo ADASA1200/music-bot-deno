@@ -1,47 +1,45 @@
-FROM denoland/deno:latest
+# =====================================================================
+#  Music Bot – hardened image (June 2026)
+#  Base = Deno (for the app server + as yt-dlp's JS runtime for nsig),
+#  plus Python (yt-dlp), Node (PO-token generator), ffmpeg.
+# =====================================================================
+FROM denoland/deno:debian
 
-התקנת תלויות מערכת בסיסיות (ללא צורך ב-pip)
+# ---- System dependencies ----
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      python3 python3-pip \
+      ffmpeg curl git ca-certificates \
+      nodejs npm \
+    && rm -rf /var/lib/apt/lists/*
 
-RUN apt-get update && apt-get install -y 
+# ---- yt-dlp (latest) + curl_cffi (enables --impersonate / TLS spoofing)
+#      + the bgutil PO-token *plugin* for yt-dlp ----
+RUN pip3 install --no-cache-dir --break-system-packages \
+      "yt-dlp[default]" \
+      curl_cffi \
+      bgutil-ytdlp-pot-provider
 
-python3 
-
-ffmpeg 
-
-curl 
-
-ca-certificates 
-
-&& apt-get clean
-
-הורדת yt-dlp ישירות כקובץ הרצה (עוקף את חסימת האבטחה של פייתון)
-
-RUN curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp 
-
-&& chmod a+rx /usr/local/bin/yt-dlp
-
-הגדרת תיקיית עבודה
+# ---- Build the bgutil PO-token generator (script mode).
+#      This is what makes traffic look like a real BotGuard-attested client.
+#      Bump BGUTIL_VERSION to match the installed plugin if needed. ----
+ARG BGUTIL_VERSION=1.3.1
+RUN git clone --single-branch --branch ${BGUTIL_VERSION} \
+      https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git /opt/bgutil \
+    && cd /opt/bgutil/server \
+    && npm ci \
+    && npx tsc
 
 WORKDIR /app
-
-העתקת קוד השרת
-
 COPY server.ts .
-
-יצירת תיקייה זמנית לעיבוד הקבצים
 
 RUN mkdir -p /tmp && chmod 1777 /tmp
 
-פתיחת פורט
-
 EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
+    CMD curl -f http://localhost:8000/health || exit 1
 
-בדיקת תקינות שהשרת חי
-
-HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 
-
-CMD curl -f http://localhost:8000/health || exit 1
-
-הפעלת השרת
-
-CMD ["deno", "run", "--allow-net", "--allow-env", "--allow-read", "--allow-write", "--unstable-process", "--unstable-fs", "server.ts"]
+# --allow-run is REQUIRED so the app can spawn yt-dlp (the original file
+# was missing it). The unstable flags from the old version are dropped.
+CMD ["deno", "run", \
+     "--allow-net", "--allow-env", "--allow-read", "--allow-write", "--allow-run", \
+     "server.ts"]
