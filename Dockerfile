@@ -1,31 +1,47 @@
 FROM denoland/deno:latest
 
-# Install system dependencies: yt-dlp, ffmpeg, curl, and common utilities
-RUN apt-get update && apt-get install -y \
-    python3 \
-    python3-pip \
-    ffmpeg \
-    curl \
-    git \
-    ca-certificates \
-    && pip3 install --upgrade yt-dlp \
-    && apt-get clean
+התקנת תלויות מערכת בסיסיות (ללא צורך ב-pip)
 
-# Create app directory
+RUN apt-get update && apt-get install -y 
+
+python3 
+
+ffmpeg 
+
+curl 
+
+ca-certificates 
+
+&& apt-get clean
+
+הורדת yt-dlp ישירות כקובץ הרצה (עוקף את חסימת האבטחה של פייתון)
+
+RUN curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp 
+
+&& chmod a+rx /usr/local/bin/yt-dlp
+
+הגדרת תיקיית עבודה
+
 WORKDIR /app
 
-# Copy server code
+העתקת קוד השרת
+
 COPY server.ts .
 
-# Create temp directory for processing
+יצירת תיקייה זמנית לעיבוד הקבצים
+
 RUN mkdir -p /tmp && chmod 1777 /tmp
 
-# Expose port (Render will use this)
+פתיחת פורט
+
 EXPOSE 8000
 
-# Health check (Render looks for this)
-HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD curl -f http://localhost:8000/health || exit 1
+בדיקת תקינות שהשרת חי
 
-# Run the server
+HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 
+
+CMD curl -f http://localhost:8000/health || exit 1
+
+הפעלת השרת
+
 CMD ["deno", "run", "--allow-net", "--allow-env", "--allow-read", "--allow-write", "--unstable-process", "--unstable-fs", "server.ts"]
