@@ -1,23 +1,31 @@
-# Dockerfile
-FROM denoland/deno:ubuntu
+FROM denoland/deno:latest
 
-# התקנת תלויות מערכת: ffmpeg ו-python3 (עבור yt-dlp)
-RUN apt-get update && \
-    apt-get install -y ffmpeg python3 wget && \
-    rm -rf /var/lib/apt/lists/*
+# Install system dependencies: yt-dlp, ffmpeg, curl, and common utilities
+RUN apt-get update && apt-get install -y \
+    python3 \
+    python3-pip \
+    ffmpeg \
+    curl \
+    git \
+    ca-certificates \
+    && pip3 install --upgrade yt-dlp \
+    && apt-get clean
 
-# התקנת yt-dlp בגרסה העדכנית ביותר
-RUN wget https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -O /usr/local/bin/yt-dlp && \
-    chmod a+rx /usr/local/bin/yt-dlp
-
-# הגדרת תיקיית עבודה
+# Create app directory
 WORKDIR /app
 
-# העתקת קוד השרת אל תוך הקונטיינר
+# Copy server code
 COPY server.ts .
 
-# חשיפת הפורט שעליו השרת ירוץ
+# Create temp directory for processing
+RUN mkdir -p /tmp && chmod 1777 /tmp
+
+# Expose port (Render will use this)
 EXPOSE 8000
 
-# הפעלת שרת Deno עם כל ההרשאות הנדרשות (רשת, קריאה וכתיבה לקבצים זמניים, גישה למשתני סביבה והרצת פקודות מערכת)
-CMD ["run", "--allow-net", "--allow-read", "--allow-write", "--allow-env", "--allow-run", "server.ts"]
+# Health check (Render looks for this)
+HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
+    CMD curl -f http://localhost:8000/health || exit 1
+
+# Run the server
+CMD ["deno", "run", "--allow-net", "--allow-env", "--allow-read", "--allow-write", "--unstable-process", "--unstable-fs", "server.ts"]
