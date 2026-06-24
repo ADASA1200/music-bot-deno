@@ -137,6 +137,18 @@ function buildArgs(url: string, out: string, a: Attempt): string[] {
   return args;
 }
 
+// Pull the *real* failure out of yt-dlp stderr: strip ANSI colours, prefer
+// the actual ERROR:/bot-detection lines, and ignore deno's npm-download noise.
+function cleanError(raw: string): string {
+  const noAnsi = raw.replace(/\u001b\[[0-9;]*m/g, "");
+  const lines = noAnsi.split("\n").map((l) => l.trim()).filter(Boolean);
+  const signal = lines.filter((l) =>
+    /^ERROR:|Sign in to confirm|not a bot|HTTP Error|403|Only images|SABR|Requested format|Private video|unavailable/i.test(l)
+  );
+  const picked = signal.length ? signal.join(" | ") : lines.slice(-3).join(" | ");
+  return picked.slice(0, 600);
+}
+
 async function downloadAndConvertAudio(url: string, out: string): Promise<void> {
   let lastErr = "";
   for (let i = 0; i < ATTEMPTS.length; i++) {
@@ -148,8 +160,10 @@ async function downloadAndConvertAudio(url: string, out: string): Promise<void> 
         console.log(`[✓] download ok on attempt ${i + 1}`);
         return;
       }
-      lastErr = new TextDecoder().decode(stderr);
-      console.warn(`[⚠] attempt ${i + 1} failed: ${lastErr.slice(0, 160)}`);
+      const raw = new TextDecoder().decode(stderr);
+      console.error(`[stderr attempt ${i + 1}]\n${raw}`); // FULL output in Render logs
+      lastErr = cleanError(raw);
+      console.warn(`[⚠] attempt ${i + 1} -> ${lastErr}`);
     } catch (e) {
       lastErr = e instanceof Error ? e.message : String(e);
       console.error(`[✗] attempt ${i + 1} error: ${lastErr}`);
@@ -157,7 +171,7 @@ async function downloadAndConvertAudio(url: string, out: string): Promise<void> 
     // small backoff before next client
     await new Promise((r) => setTimeout(r, 1500 * (i + 1)));
   }
-  throw new Error(`yt-dlp failed on all ${ATTEMPTS.length} clients. Last: ${lastErr.slice(0, 300)}`);
+  throw new Error(`yt-dlp failed on all ${ATTEMPTS.length} clients. Last: ${lastErr}`);
 }
 
 // ===================== Upload to Google Drive =====================
